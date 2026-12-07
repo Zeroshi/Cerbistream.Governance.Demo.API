@@ -7,8 +7,9 @@
   </PropertyGroup>
 
   <ItemGroup>
-    <PackageReference Include="CerbiStream" Version="2.0.5" />
-    <PackageReference Include="Cerbi.Governance.Runtime" Version="1.1.7" />
+    <!-- Latest published CerbiStream is 2.0.127; bump to 2.1.0 once it is on NuGet. -->
+    <PackageReference Include="CerbiStream" Version="2.0.127" />
+    <PackageReference Include="Cerbi.Governance.Runtime" Version="2.0.43" />
     <PackageReference Include="Swashbuckle.AspNetCore" Version="10.1.0" />
   </ItemGroup>
 
