@@ -2,40 +2,34 @@
 using CerbiStream.Configuration;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.Extensions.Logging;
+using System.Collections;
 using System.Text.Json;
 
 var builder = WebApplication.CreateBuilder(args);
 
-// REQUIRED: path to Cerbi governance profile (override with CERBI_GOVERNANCE_PATH when deploying)
+// Canonical flat profile path (override with CERBI_GOVERNANCE_PATH when deploying)
 var cerbiGovernancePath = Environment.GetEnvironmentVariable("CERBI_GOVERNANCE_PATH")
     ?? Path.Combine(AppContext.BaseDirectory, "config", "cerbi_governance.json");
 
+if (!File.Exists(cerbiGovernancePath))
+{
+    throw new FileNotFoundException(
+        $"Cerbi governance profile not found at '{cerbiGovernancePath}'. Set CERBI_GOVERNANCE_PATH or copy config/cerbi_governance.json.",
+        cerbiGovernancePath);
+}
+
+// Host setup matching the CerbiStream README: AddCerbiStream() with governance covering
+// the app's console (and any other sinks registered on the inner factory).
 builder.Logging.ClearProviders();
-builder.Logging.AddConsole();
+builder.Logging.AddCerbiStream(options => options
+    .EnableDeveloperMode()
+    .WithGovernanceProfile("default")
+    .WithGovernanceConfigPath(cerbiGovernancePath)
+    .WithInnerFactoryProvider(() => LoggerFactory.Create(b =>
+        b.AddConsole().SetMinimumLevel(LogLevel.Information))));
 
-// REQUIRED: CerbiStream governed logging (enforces profile before logs hit sinks).
-// OPTIONAL best practice: guard missing/invalid profile so startup doesn’t crash; Cerbi will still run if you remove the guard, but failure won’t be graceful.
-if (File.Exists(cerbiGovernancePath))
-{
-    try
-    {
-        builder.Logging.AddCerbiGovernanceRuntime(
-            LoggerFactory.Create(b => b.AddConsole()),
-            profileName: "default",
-            configPath: cerbiGovernancePath);
-    }
-    catch (Exception ex)
-    {
-        Console.WriteLine($"[CerbiStream] Failed to enable governed logging: {ex.Message}. Falling back to console-only logging.");
-    }
-}
-else
-{
-    Console.WriteLine($"[CerbiStream] Governance profile not found at '{cerbiGovernancePath}'. Running without governed logging.");
-}
-
-// REQUIRED: runtime validator to annotate/validate structured data using the Cerbi profile (hot-reloads on file changes).
-// OPTIONAL best practice: input validation below (header/body/topic) for clean 400/403 responses; Cerbi runtime will still annotate without it.
+// Runtime validator for request-time annotation (hot-reloads when the profile file changes).
+// Use the one-argument FileGovernanceSource constructor for a root-level canonical Profile.
 var governanceSource = new FileGovernanceSource(cerbiGovernancePath);
 var validator = new RuntimeGovernanceValidator(
     isEnabled: () => true,
@@ -56,12 +50,11 @@ app.UseHttpsRedirection();
 app.UseSwagger();
 app.UseSwaggerUI();
 
-// Health/readiness endpoint
 app.MapGet("/healthz", () => Results.Ok(new { status = "ok" }))
     .WithName("Health")
     .WithTags("Health");
 
-// Expose the active Cerbi governance profile (helps confirm which rules are loaded)
+// Expose the active canonical Cerbi governance profile
 app.MapGet("/governance/profile", () =>
 {
     var profile = governanceSource.Load();
@@ -71,10 +64,13 @@ app.MapGet("/governance/profile", () =>
 }).WithName("GetGovernanceProfile")
   .WithTags("Governance");
 
-// Demo governance evaluation endpoint: flattens metadata, validates via Cerbi runtime, and returns allow/deny.
-app.MapPost("/event", ([FromHeader(Name = "x-user-role")] string? userRole, [FromBody] EventRequest request, RuntimeGovernanceValidator validator, ILogger<Program> logger) =>
+// Demo endpoint: flattens metadata, validates via Cerbi runtime, logs through CerbiStream, allow/deny.
+app.MapPost("/event", (
+    [FromHeader(Name = "x-user-role")] string? userRole,
+    [FromBody] EventRequest request,
+    RuntimeGovernanceValidator validator,
+    ILoggerFactory loggerFactory) =>
 {
-    // OPTIONAL best practice: app-level input validation for clearer client errors; Cerbi runtime would still annotate without it
     if (request is null)
     {
         return Results.BadRequest("Request body is required.");
@@ -92,8 +88,8 @@ app.MapPost("/event", ([FromHeader(Name = "x-user-role")] string? userRole, [Fro
         return Results.BadRequest("Header 'x-user-role' is required.");
     }
 
-    // Build a flat record for validation (metadata keys become top-level for governance checks)
-    var record = new Dictionary<string, object>
+    // Flatten metadata so governance rules apply to fields like password / ssn.
+    var record = new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase)
     {
         ["topic"] = request.Topic,
         ["userRole"] = userRole
@@ -104,24 +100,65 @@ app.MapPost("/event", ([FromHeader(Name = "x-user-role")] string? userRole, [Fro
         record[kvp.Key] = kvp.Value;
     }
 
-    // Keep original metadata for echoing/logging; validation already ran on flattened fields
-    record["metadata"] = request.Metadata;
-
     validator.ValidateInPlace(record);
 
-    var hasViolations = record.TryGetValue("GovernanceViolations", out var violationsObj)
-                        && violationsObj is IEnumerable<object> enumerable
-                        && enumerable.Cast<object>().Any();
+    var violations = ExtractViolations(record);
     var relaxed = record.TryGetValue("GovernanceRelaxed", out var relaxedObj) && relaxedObj is bool b && b;
 
-    logger.LogInformation("Governance evaluated {@Record}", record);
-
-    if (hasViolations && !relaxed)
+    // Log through CerbiStream so console output shows redaction + violation tags.
+    // Pass only fields that exist on the governed record so missing PII keys are not invented.
+    var logger = loggerFactory.CreateLogger("GovernanceDemo");
+    var logState = new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase)
     {
-        return Results.Json(new GovernanceDecisionResponse(request.Topic, false, "Governance violations present"), statusCode: StatusCodes.Status403Forbidden);
+        ["topic"] = record.GetValueOrDefault("topic") ?? request.Topic,
+        ["userRole"] = record.GetValueOrDefault("userRole") ?? userRole!
+    };
+    foreach (var key in new[] { "email", "password", "ssn", "creditCard", "secret", "token", "apiKey" })
+    {
+        if (record.TryGetValue(key, out var value))
+        {
+            logState[key] = value;
+        }
     }
 
-    return Results.Ok(new GovernanceDecisionResponse(request.Topic, true, "Governed and accepted"));
+    if (record.TryGetValue("GovernanceViolations", out var govViolations))
+    {
+        logState["GovernanceViolations"] = govViolations;
+    }
+
+    logger.Log(
+        LogLevel.Information,
+        new EventId(1001, "GovernanceEvaluated"),
+        logState,
+        exception: null,
+        formatter: static (state, _) =>
+        {
+            var topic = state.TryGetValue("topic", out var t) ? t : "";
+            var role = state.TryGetValue("userRole", out var r) ? r : "";
+            var email = state.TryGetValue("email", out var e) ? e : null;
+            var password = state.TryGetValue("password", out var p) ? p : null;
+            var ssn = state.TryGetValue("ssn", out var s) ? s : null;
+            return $"Governance evaluated topic={topic} userRole={role} email={email} password={password} ssn={ssn}";
+        });
+
+    if (violations.Count > 0 && !relaxed)
+    {
+        return Results.Json(
+            new GovernanceDecisionResponse(
+                request.Topic,
+                Allowed: false,
+                Reason: "Governance violations present",
+                Violations: violations,
+                RedactedRecord: SanitizeForResponse(record)),
+            statusCode: StatusCodes.Status403Forbidden);
+    }
+
+    return Results.Ok(new GovernanceDecisionResponse(
+        request.Topic,
+        Allowed: true,
+        Reason: "Governed and accepted",
+        Violations: violations,
+        RedactedRecord: SanitizeForResponse(record)));
 })
 .Produces<GovernanceDecisionResponse>(StatusCodes.Status200OK)
 .Produces(StatusCodes.Status400BadRequest)
@@ -131,7 +168,50 @@ app.MapPost("/event", ([FromHeader(Name = "x-user-role")] string? userRole, [Fro
 
 app.Run();
 
-// Request/response DTOs for the demo endpoint
+static List<string> ExtractViolations(Dictionary<string, object> record)
+{
+    if (!record.TryGetValue("GovernanceViolations", out var raw) || raw is null)
+    {
+        return new List<string>();
+    }
+
+    if (raw is IEnumerable enumerable and not string)
+    {
+        return enumerable.Cast<object?>()
+            .Where(x => x is not null)
+            .Select(x => x!.ToString() ?? string.Empty)
+            .Where(s => !string.IsNullOrWhiteSpace(s))
+            .ToList();
+    }
+
+    var single = raw.ToString();
+    return string.IsNullOrWhiteSpace(single)
+        ? new List<string>()
+        : new List<string> { single };
+}
+
+static Dictionary<string, object?> SanitizeForResponse(Dictionary<string, object> record)
+{
+    // Return a compact, JSON-friendly view for the demo response (skip nested metadata dump).
+    var keys = new[]
+    {
+        "topic", "userRole", "email", "password", "ssn", "creditCard",
+        "GovernanceProfileUsed", "GovernanceEnforced", "GovernanceRelaxed",
+        "GovernanceViolations", "GovernanceDecision", "EnforcementAction"
+    };
+
+    var result = new Dictionary<string, object?>(StringComparer.OrdinalIgnoreCase);
+    foreach (var key in keys)
+    {
+        if (record.TryGetValue(key, out var value))
+        {
+            result[key] = value;
+        }
+    }
+
+    return result;
+}
+
 public class EventRequest
 {
     public string Topic { get; set; } = string.Empty;
@@ -139,6 +219,11 @@ public class EventRequest
     public Dictionary<string, object>? Metadata { get; set; }
 }
 
-public record GovernanceDecisionResponse(string Topic, bool Allowed, string Reason);
+public record GovernanceDecisionResponse(
+    string Topic,
+    bool Allowed,
+    string Reason,
+    List<string> Violations,
+    Dictionary<string, object?> RedactedRecord);
 
 public partial class Program { }

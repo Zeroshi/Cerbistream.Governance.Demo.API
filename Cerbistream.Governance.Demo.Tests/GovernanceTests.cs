@@ -1,11 +1,13 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Linq;
 using System.Net;
 using System.Net.Http;
 using System.Net.Http.Json;
 using System.Text.Json;
 using System.Threading.Tasks;
+using Cerbi.Governance;
 using Microsoft.AspNetCore.Mvc.Testing;
 using Xunit;
 
@@ -28,48 +30,103 @@ public class GovernanceTests : IClassFixture<CustomWebApplicationFactory>
     [Fact]
     public async Task Health_ReturnsOk()
     {
-        // Verifies app is up and middleware pipeline is configured
         var response = await _client.GetAsync("/healthz");
         Assert.Equal(HttpStatusCode.OK, response.StatusCode);
     }
 
     [Fact]
-    public async Task GovernanceProfile_ReturnsProfile()
+    public async Task GovernanceProfile_ReturnsCanonicalProfile()
     {
-        // Confirms the Cerbi governance profile is served and parsed
         var response = await _client.GetAsync("/governance/profile");
         response.EnsureSuccessStatusCode();
         var document = await response.Content.ReadFromJsonAsync<JsonElement>();
-        var hasLoggingProfiles = document.EnumerateObject().Any(p => string.Equals(p.Name, "LoggingProfiles", StringComparison.OrdinalIgnoreCase));
-        Assert.True(hasLoggingProfiles);
+
+        Assert.True(document.TryGetProperty("name", out var name) || document.TryGetProperty("Name", out name));
+        Assert.Equal("default", name.GetString(), ignoreCase: true);
+
+        Assert.True(
+            document.TryGetProperty("appName", out _) || document.TryGetProperty("AppName", out _),
+            "Canonical profile should include appName.");
+        Assert.True(
+            document.TryGetProperty("version", out _) || document.TryGetProperty("Version", out _),
+            "Canonical profile should include version.");
+        Assert.True(
+            document.TryGetProperty("fieldSeverities", out _) || document.TryGetProperty("FieldSeverities", out _),
+            "Canonical profile should include fieldSeverities.");
+        Assert.False(
+            document.TryGetProperty("LoggingProfiles", out _),
+            "Canonical profile must not use the legacy LoggingProfiles wrapper.");
+    }
+
+    [Fact]
+    public void GovernanceConfigFiles_Are_Copied_To_Output()
+    {
+        var baseDirectory = AppContext.BaseDirectory;
+        Assert.True(File.Exists(Path.Combine(baseDirectory, "config", "cerbi_governance.json")));
+        Assert.True(File.Exists(Path.Combine(baseDirectory, "config", "governance-policy.json")));
+    }
+
+    [Fact]
+    public void CanonicalProfile_Redacts_Pii_And_Flags_Violations()
+    {
+        var path = Path.Combine(AppContext.BaseDirectory, "config", "cerbi_governance.json");
+        var source = new FileGovernanceSource(path);
+        var validator = new RuntimeGovernanceValidator(() => true, "default", source);
+
+        var record = new Dictionary<string, object>
+        {
+            ["topic"] = "user-data",
+            ["email"] = "a@b.com",
+            ["ssn"] = "111-11-1111",
+            ["password"] = "secret"
+        };
+
+        validator.ValidateInPlace(record);
+
+        Assert.Equal("[REDACTED]", record["ssn"]?.ToString());
+        Assert.Equal("[REDACTED]", record["password"]?.ToString());
+        Assert.Equal("a@b.com", record["email"]?.ToString());
+
+        Assert.True(record.TryGetValue("GovernanceViolations", out var violationsObj));
+        var violations = ((System.Collections.IEnumerable)violationsObj!)
+            .Cast<object>()
+            .Select(v => v.ToString() ?? string.Empty)
+            .ToList();
+
+        Assert.Contains(violations, v => v.Contains("ssn", StringComparison.OrdinalIgnoreCase));
+        Assert.Contains(violations, v => v.Contains("password", StringComparison.OrdinalIgnoreCase));
     }
 
     [Fact]
     public async Task Event_Allows_When_No_Violations()
     {
-        // Valid request with no disallowed fields should be allowed
         var response = await PostEvent(new EventRequest
         {
             Topic = "user-data",
-            Metadata = new Dictionary<string, object>()
+            Metadata = new Dictionary<string, object>
+            {
+                ["email"] = "a@b.com"
+            }
         }, userRole: "Compliance");
 
         Assert.Equal(HttpStatusCode.OK, response.StatusCode);
         var decision = await response.Content.ReadFromJsonAsync<GovernanceDecisionResponse>();
         Assert.NotNull(decision);
         Assert.True(decision!.Allowed);
+        Assert.Empty(decision.Violations);
     }
 
     [Fact]
     public async Task Event_Forbidden_When_Governance_Violation()
     {
-        // Disallowed field (password) should trigger governance violation and 403
         var response = await PostEvent(new EventRequest
         {
             Topic = "user-data",
             Metadata = new Dictionary<string, object>
             {
-                ["password"] = "secret"
+                ["password"] = "secret",
+                ["ssn"] = "111-11-1111",
+                ["email"] = "a@b.com"
             }
         }, userRole: "Support");
 
@@ -77,12 +134,18 @@ public class GovernanceTests : IClassFixture<CustomWebApplicationFactory>
         var decision = await response.Content.ReadFromJsonAsync<GovernanceDecisionResponse>();
         Assert.NotNull(decision);
         Assert.False(decision!.Allowed);
+        Assert.NotEmpty(decision.Violations);
+        Assert.Contains(decision.Violations, v => v.Contains("password", StringComparison.OrdinalIgnoreCase));
+        Assert.Contains(decision.Violations, v => v.Contains("ssn", StringComparison.OrdinalIgnoreCase));
+
+        Assert.NotNull(decision.RedactedRecord);
+        Assert.Equal("[REDACTED]", decision.RedactedRecord!["password"]?.ToString());
+        Assert.Equal("[REDACTED]", decision.RedactedRecord["ssn"]?.ToString());
     }
 
     [Fact]
     public async Task Event_BadRequest_When_Topic_Missing()
     {
-        // Missing topic should short-circuit with 400
         var response = await PostEvent(new EventRequest { Topic = "" }, userRole: "Compliance");
         Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
     }

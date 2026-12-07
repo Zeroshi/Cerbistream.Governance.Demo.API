@@ -1,6 +1,35 @@
 @Cerbistream.Governance.Demo_HostAddress = http://localhost:5138
 
-GET {{Cerbistream.Governance.Demo_HostAddress}}/weatherforecast/
+### Health
+GET {{Cerbistream.Governance.Demo_HostAddress}}/healthz
 Accept: application/json
 
-###
+### Canonical governance profile
+GET {{Cerbistream.Governance.Demo_HostAddress}}/governance/profile
+Accept: application/json
+
+### Allowed event (no forbidden fields)
+POST {{Cerbistream.Governance.Demo_HostAddress}}/event
+Content-Type: application/json
+x-user-role: Compliance
+
+{
+  "topic": "user-data",
+  "metadata": {
+    "email": "a@b.com"
+  }
+}
+
+### Violation + PII redaction (password / ssn)
+POST {{Cerbistream.Governance.Demo_HostAddress}}/event
+Content-Type: application/json
+x-user-role: Support
+
+{
+  "topic": "user-data",
+  "metadata": {
+    "email": "a@b.com",
+    "ssn": "111-11-1111",
+    "password": "secret"
+  }
+}
