@@ -196,6 +196,7 @@ static Dictionary<string, object?> SanitizeForResponse(Dictionary<string, object
     var keys = new[]
     {
         "topic", "userRole", "email", "password", "ssn", "creditCard",
+        "secret", "token", "apiKey",
         "GovernanceProfileUsed", "GovernanceEnforced", "GovernanceRelaxed",
         "GovernanceViolations", "GovernanceDecision", "EnforcementAction"
     };

@@ -39,6 +39,9 @@ jobs:
       - name: Application startup and PII redaction smoke check
         run: |
           set -euo pipefail
+          SSN_SENTINEL='111-22-3333'
+          PASSWORD_SENTINEL='CerbiSmokePwd-9f3c2a71'
+          API_KEY_SENTINEL='CerbiSmokeApiKey-7b1e4d90'
           dotnet run --project Cerbistream.Governance.Demo/Cerbistream.Governance.Demo.csproj --configuration Release --framework net8.0 --no-build --urls http://127.0.0.1:5080 > smoke.log 2>&1 &
           APP_PID=$!
           trap 'kill $APP_PID 2>/dev/null || true' EXIT
@@ -52,10 +55,18 @@ jobs:
           BODY=$(curl -s -X POST http://127.0.0.1:5080/event \
             -H 'Content-Type: application/json' \
             -H 'x-user-role: Support' \
-            -d '{"topic":"user-data","metadata":{"email":"a@b.com","ssn":"111-11-1111","password":"secret"}}')
+            -d "{\"topic\":\"user-data\",\"metadata\":{\"email\":\"a@b.com\",\"ssn\":\"${SSN_SENTINEL}\",\"password\":\"${PASSWORD_SENTINEL}\",\"apiKey\":\"${API_KEY_SENTINEL}\"}}")
           echo "$BODY" | grep -q '\[REDACTED\]'
           echo "$BODY" | grep -qi 'Forbidden: ssn'
           echo "$BODY" | grep -qi 'Forbidden: password'
+          echo "$BODY" | grep -qi 'Forbidden: apiKey'
+          echo "$BODY" | grep -q '"apiKey":"\[REDACTED\]"'
+          ! echo "$BODY" | grep -Fq "$SSN_SENTINEL"
+          ! echo "$BODY" | grep -Fq "$PASSWORD_SENTINEL"
+          ! echo "$BODY" | grep -Fq "$API_KEY_SENTINEL"
           sleep 1
           grep -q '\*\*\*REDACTED\*\*\*' smoke.log
           grep -q 'GovernanceDemo' smoke.log
+          ! grep -Fq "$SSN_SENTINEL" smoke.log
+          ! grep -Fq "$PASSWORD_SENTINEL" smoke.log
+          ! grep -Fq "$API_KEY_SENTINEL" smoke.log

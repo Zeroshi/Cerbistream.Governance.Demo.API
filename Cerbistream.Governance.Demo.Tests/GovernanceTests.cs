@@ -119,28 +119,40 @@ public class GovernanceTests : IClassFixture<CustomWebApplicationFactory>
     [Fact]
     public async Task Event_Forbidden_When_Governance_Violation()
     {
+        const string passwordSentinel = "CerbiTestPwd-4e8a1c02";
+        const string ssnSentinel = "999-88-7777";
+        const string apiKeySentinel = "CerbiTestApiKey-6d0b9f44";
+
         var response = await PostEvent(new EventRequest
         {
             Topic = "user-data",
             Metadata = new Dictionary<string, object>
             {
-                ["password"] = "secret",
-                ["ssn"] = "111-11-1111",
+                ["password"] = passwordSentinel,
+                ["ssn"] = ssnSentinel,
+                ["apiKey"] = apiKeySentinel,
                 ["email"] = "a@b.com"
             }
         }, userRole: "Support");
 
         Assert.Equal(HttpStatusCode.Forbidden, response.StatusCode);
+        var raw = await response.Content.ReadAsStringAsync();
+        Assert.DoesNotContain(passwordSentinel, raw);
+        Assert.DoesNotContain(ssnSentinel, raw);
+        Assert.DoesNotContain(apiKeySentinel, raw);
+
         var decision = await response.Content.ReadFromJsonAsync<GovernanceDecisionResponse>();
         Assert.NotNull(decision);
         Assert.False(decision!.Allowed);
         Assert.NotEmpty(decision.Violations);
         Assert.Contains(decision.Violations, v => v.Contains("password", StringComparison.OrdinalIgnoreCase));
         Assert.Contains(decision.Violations, v => v.Contains("ssn", StringComparison.OrdinalIgnoreCase));
+        Assert.Contains(decision.Violations, v => v.Contains("apiKey", StringComparison.OrdinalIgnoreCase));
 
         Assert.NotNull(decision.RedactedRecord);
         Assert.Equal("[REDACTED]", decision.RedactedRecord!["password"]?.ToString());
         Assert.Equal("[REDACTED]", decision.RedactedRecord["ssn"]?.ToString());
+        Assert.Equal("[REDACTED]", decision.RedactedRecord["apiKey"]?.ToString());
     }
 
     [Fact]
