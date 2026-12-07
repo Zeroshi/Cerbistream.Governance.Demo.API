@@ -162,6 +162,49 @@ public class GovernanceTests : IClassFixture<CustomWebApplicationFactory>
         Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
     }
 
+    [Fact]
+    public async Task Event_Keeps_Request_Identity_When_Metadata_Tries_To_Overwrite()
+    {
+        var response = await PostEvent(new EventRequest
+        {
+            Topic = "user-data",
+            Metadata = new Dictionary<string, object>
+            {
+                ["topic"] = "forged-topic",
+                ["userRole"] = "forged-role",
+                ["email"] = "a@b.com"
+            }
+        }, userRole: "Compliance");
+
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        var decision = await response.Content.ReadFromJsonAsync<GovernanceDecisionResponse>();
+        Assert.NotNull(decision);
+        Assert.Equal("user-data", decision!.Topic);
+        Assert.Equal("user-data", decision.RedactedRecord!["topic"]?.ToString());
+        Assert.Equal("Compliance", decision.RedactedRecord["userRole"]?.ToString());
+    }
+
+    [Fact]
+    public async Task Event_Includes_Custom_Governed_Field_In_RedactedRecord()
+    {
+        var response = await PostEvent(new EventRequest
+        {
+            Topic = "user-data",
+            Metadata = new Dictionary<string, object>
+            {
+                ["token"] = "CerbiCustomToken-aa11bb22",
+                ["email"] = "a@b.com"
+            }
+        }, userRole: "Support");
+
+        Assert.Equal(HttpStatusCode.Forbidden, response.StatusCode);
+        var decision = await response.Content.ReadFromJsonAsync<GovernanceDecisionResponse>();
+        Assert.NotNull(decision);
+        Assert.False(decision!.Allowed);
+        Assert.Contains(decision.Violations, v => v.Contains("token", StringComparison.OrdinalIgnoreCase));
+        Assert.Equal("[REDACTED]", decision.RedactedRecord!["token"]?.ToString());
+    }
+
     private async Task<HttpResponseMessage> PostEvent(EventRequest request, string userRole)
     {
         using var message = JsonContent.Create(request);

@@ -3,6 +3,7 @@ using CerbiStream.Configuration;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.Extensions.Logging;
 using System.Collections;
+using System.Text;
 using System.Text.Json;
 
 var builder = WebApplication.CreateBuilder(args);
@@ -89,6 +90,7 @@ app.MapPost("/event", (
     }
 
     // Flatten metadata so governance rules apply to fields like password / ssn.
+    // Keep request-derived topic and header-derived userRole authoritative.
     var record = new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase)
     {
         ["topic"] = request.Topic,
@@ -97,6 +99,12 @@ app.MapPost("/event", (
 
     foreach (var kvp in request.Metadata)
     {
+        if (string.Equals(kvp.Key, "topic", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(kvp.Key, "userRole", StringComparison.OrdinalIgnoreCase))
+        {
+            continue;
+        }
+
         record[kvp.Key] = kvp.Value;
     }
 
@@ -106,18 +114,18 @@ app.MapPost("/event", (
     var relaxed = record.TryGetValue("GovernanceRelaxed", out var relaxedObj) && relaxedObj is bool b && b;
 
     // Log through CerbiStream so console output shows redaction + violation tags.
-    // Pass only fields that exist on the governed record so missing PII keys are not invented.
+    // Use request/header identity (not metadata) and scrub log-control characters.
     var logger = loggerFactory.CreateLogger("GovernanceDemo");
     var logState = new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase)
     {
-        ["topic"] = record.GetValueOrDefault("topic") ?? request.Topic,
-        ["userRole"] = record.GetValueOrDefault("userRole") ?? userRole!
+        ["topic"] = ScrubLogValue(request.Topic),
+        ["userRole"] = ScrubLogValue(userRole)
     };
     foreach (var key in new[] { "email", "password", "ssn", "creditCard", "secret", "token", "apiKey" })
     {
         if (record.TryGetValue(key, out var value))
         {
-            logState[key] = value;
+            logState[key] = ScrubLogValue(value);
         }
     }
 
@@ -192,25 +200,46 @@ static List<string> ExtractViolations(Dictionary<string, object> record)
 
 static Dictionary<string, object?> SanitizeForResponse(Dictionary<string, object> record)
 {
-    // Return a compact, JSON-friendly view for the demo response (skip nested metadata dump).
-    var keys = new[]
-    {
-        "topic", "userRole", "email", "password", "ssn", "creditCard",
-        "secret", "token", "apiKey",
-        "GovernanceProfileUsed", "GovernanceEnforced", "GovernanceRelaxed",
-        "GovernanceViolations", "GovernanceDecision", "EnforcementAction"
-    };
-
+    // Include every governed top-level field after validation so custom profile
+    // forbidden fields still appear in redactedRecord, not only a hard-coded list.
     var result = new Dictionary<string, object?>(StringComparer.OrdinalIgnoreCase);
-    foreach (var key in keys)
+    foreach (var kvp in record)
     {
-        if (record.TryGetValue(key, out var value))
+        if (kvp.Value is IDictionary)
         {
-            result[key] = value;
+            // Skip nested maps (e.g. accidental metadata dumps); keep scalars/lists.
+            continue;
         }
+
+        result[kvp.Key] = kvp.Value;
     }
 
     return result;
+}
+
+static object ScrubLogValue(object? value)
+{
+    if (value is null)
+    {
+        return string.Empty;
+    }
+
+    if (value is not string text)
+    {
+        return value;
+    }
+
+    var builder = new StringBuilder(text.Length);
+    foreach (var ch in text)
+    {
+        builder.Append(ch switch
+        {
+            '\r' or '\n' or '\u2028' or '\u2029' => ' ',
+            _ => ch
+        });
+    }
+
+    return builder.ToString();
 }
 
 public class EventRequest

@@ -93,7 +93,14 @@ Expected HTTP `200`:
   "topic": "user-data",
   "allowed": true,
   "reason": "Governed and accepted",
-  "violations": []
+  "violations": [],
+  "redactedRecord": {
+    "topic": "user-data",
+    "userRole": "Compliance",
+    "email": "a@b.com",
+    "GovernanceProfileUsed": "default",
+    "GovernanceEnforced": true
+  }
 }
 ```
 
